@@ -3,19 +3,17 @@ import struct
 import zlib
 
 from enum import IntEnum, IntFlag
-from typing import Any, NamedTuple as T, TypeAlias
-from io import BufferedReader
+from typing import Any, BinaryIO, NamedTuple as T, TypeAlias
+from io import BufferedReader, BytesIO
 
 from krita import *
 
 try:
-    from PyQt6.QtWidgets import QDialog, QFileDialog
+    from PyQt6.QtWidgets import QFileDialog
     from PyQt6.QtCore import QByteArray
-    from PyQt6.QtGui import QImage
 except:
-    from PyQt5.QtWidgets import QDialog, QFileDialog
+    from PyQt5.QtWidgets import QFileDialog
     from PyQt5.QtCore import QByteArray
-    from PyQt5.QtGui import QImage
 
 
 class Point(T):
@@ -64,6 +62,36 @@ def read_string(f: BufferedReader) -> str:
 
 def read_ignore(f: BufferedReader, size: int) -> None:
     _ = f.seek(size, 1)
+
+def write_uint(f: BinaryIO, value: int, size: int) -> None:
+    f.write(value.to_bytes(size, byteorder="little", signed=False))
+
+def write_sint(f: BinaryIO, value: int, size: int) -> None:
+    f.write(value.to_bytes(size, byteorder="little", signed=True))
+
+def write_fixed(f: BinaryIO, value: Fixed) -> None:
+    write_uint(f, value.lhs, 2)
+    write_uint(f, value.rhs, 2)
+
+def write_string(f: BinaryIO, s: str) -> None:
+    data = s.encode("utf-8")
+    write_uint(f, len(data), 2)
+    f.write(data)
+
+def write_zeros(f: BinaryIO, amount: int) -> None:
+    f.write(bytes(amount))
+
+def write_chunk(f: BinaryIO, chunk_type: int, data: bytes) -> None:
+    write_uint(f, len(data) + 4 + 2, 4)  # size includes the 6 byte chunk header
+    write_uint(f, chunk_type, 2)
+    f.write(data)
+
+
+def swap_red_blue(data: bytes) -> bytes:
+    """RGBA <-> BGRA for 8-bit, 4-channel pixel data (Krita stores RGBA U8 as BGRA)."""
+    arr = bytearray(data)
+    arr[0::4], arr[2::4] = arr[2::4], arr[0::4]
+    return bytes(arr)
 
 
 class ChunkType(IntEnum):
@@ -157,6 +185,25 @@ def read_chunk_layer(f: BufferedReader, use_uuid: bool):
         tileset_idx,
         uuid
     )
+
+def write_chunk_layer(layer: Layer, use_uuid: bool) -> bytes:
+    b = BytesIO()
+    write_uint(b, layer.layer_flags, 2)
+    write_uint(b, layer.layer_type, 2)
+    write_uint(b, layer.child_level, 2)
+    write_uint(b, 0, 2)  # default layer width (ignored)
+    write_uint(b, 0, 2)  # default layer height (ignored)
+    write_uint(b, layer.blend_mode, 2)
+    write_uint(b, layer.opacity, 1)
+    write_zeros(b, 3)
+    write_string(b, layer.name)
+    if layer.layer_type == LayerType.TILEMAP:
+        assert layer.tileset_idx is not None
+        write_uint(b, layer.tileset_idx, 4)
+    if use_uuid:
+        assert layer.uuid is not None and len(layer.uuid) == 16
+        b.write(layer.uuid)
+    return b.getvalue()
 
 
 RawPixelData: TypeAlias = tuple[int, int, bytes]
@@ -262,6 +309,32 @@ def read_chunk_cel(f: BufferedReader, size: int) -> Cel:
             raise Exception(f"Invalid cel type `{cel_type}`")
     return Cel(layer_idx, Point(x_pos,y_pos), opacity, cel_type, z_index, data)
 
+def write_chunk_cel(cel: Cel) -> bytes:
+    # NOTE: like `read_chunk_cel`, image cel data holds *uncompressed* pixels;
+    # compression happens here.
+    b = BytesIO()
+    write_uint(b, cel.layer_idx, 2)
+    write_sint(b, cel.pos.x, 2)
+    write_sint(b, cel.pos.y, 2)
+    write_uint(b, cel.opacity, 1)
+    write_uint(b, cel.cel_type, 2)
+    write_sint(b, cel.z_index, 2)
+    write_zeros(b, 5)
+
+    match cel.cel_type:
+        case CelType.IMG_RAW | CelType.IMG_COMP:
+            assert isinstance(cel.data, tuple)
+            w, h, pixels = cel.data[:3]
+            write_uint(b, w, 2)
+            write_uint(b, h, 2)
+            b.write(zlib.compress(pixels) if cel.cel_type == CelType.IMG_COMP else pixels)
+        case CelType.LINKED:
+            assert isinstance(cel.data, int)
+            write_uint(b, cel.data, 2)
+        case _:
+            raise NotImplementedError(f"Writing cel type {cel.cel_type} is not supported")
+    return b.getvalue()
+
 def read_chunk_cel_extra(f: BufferedReader, cel: Cel) -> None:
     flags = read_uint(f, 4)
     precise_x = read_fixed(f)
@@ -281,6 +354,7 @@ def read_chunk_cel_extra(f: BufferedReader, cel: Cel) -> None:
 @dataclass
 class Frame:
     cels: list[Cel]
+    duration: int = 100  # milliseconds
 
 
 @dataclass
@@ -314,6 +388,18 @@ def read_chunk_color_profile(f: BufferedReader) -> ColorProfile:
         icc_data = f.read(icc_len)
         print("       icc data:", f"({len(icc_data)} bytes...)")
     return ColorProfile(profile_type, bool(profile_flags), gamma, icc_data)
+
+def write_chunk_color_profile(profile: ColorProfile) -> bytes:
+    b = BytesIO()
+    write_uint(b, profile.profile_type, 2)
+    write_uint(b, int(profile.flags), 2)
+    write_fixed(b, profile.gamma)
+    write_zeros(b, 8)
+    if profile.profile_type == ColorProfileType.PROFILE_ICC:
+        assert profile.data is not None
+        write_uint(b, len(profile.data), 4)
+        b.write(profile.data)
+    return b.getvalue()
 
 
 
@@ -389,6 +475,22 @@ def read_palette_chunk(f: BufferedReader):
         name = read_string(f) if (flags & 0b1) == 1 else None
         colors.append(Color(r, g, b, a, name))
     return Palette(pal_size, colors)
+
+def write_palette_chunk(pal: Palette) -> bytes:
+    b = BytesIO()
+    write_uint(b, len(pal.colors), 4)
+    write_uint(b, 0, 4)                    # first color index
+    write_uint(b, len(pal.colors) - 1, 4)  # last color index
+    write_zeros(b, 8)
+    for c in pal.colors:
+        write_uint(b, 0b1 if c.name is not None else 0, 2)
+        write_uint(b, c.r, 1)
+        write_uint(b, c.g, 1)
+        write_uint(b, c.b, 1)
+        write_uint(b, c.a, 1)
+        if c.name is not None:
+            write_string(b, c.name)
+    return b.getvalue()
 
 def read_palette_chunk_old(f: BufferedReader):
     # TODO? does this work correctly for both old chunk ver.0 and ver.1?
@@ -530,6 +632,30 @@ def read_ase_header(f: BufferedReader):
         Rect(grid_x, grid_y, grid_w, grid_h)
     )
 
+ASE_HEADER_SIZE = 128
+ASE_FRAME_HEADER_SIZE = 16
+
+def write_ase_header(f: BinaryIO, header: AsepriteFileHeader, file_size: int) -> None:
+    write_uint(f, file_size, 4)
+    write_uint(f, 0xA5E0, 2)
+    write_uint(f, header.num_frames, 2)
+    write_uint(f, header.bounds.x, 2)
+    write_uint(f, header.bounds.y, 2)
+    write_uint(f, header.bpp, 2)
+    write_uint(f, header.flags, 4)
+    write_uint(f, header.speed, 2)
+    write_zeros(f, 4 + 4)
+    write_uint(f, header.trans_idx, 1)
+    write_zeros(f, 3)
+    write_uint(f, header.num_colors, 2)
+    write_uint(f, header.px_size.x, 1)
+    write_uint(f, header.px_size.y, 1)
+    write_sint(f, header.grid.x, 2)
+    write_sint(f, header.grid.y, 2)
+    write_uint(f, header.grid.w, 2)
+    write_uint(f, header.grid.h, 2)
+    write_zeros(f, 84)
+
 
 
 @dataclass
@@ -630,7 +756,7 @@ def read_ase_file(filename: str):
                         raise NotImplementedError(f"Currently not implemented for type: {chunk_type}")
 
                 chunk_types.append(chunk_type)
-            frames.append(Frame(cels))
+            frames.append(Frame(cels, frame_duration))
             print("  Final chunk types:")
             [print(f"    {ASE_CHUNK_TYPE_NAMES[x]} ({hex(x)})") for x in chunk_types]
 
@@ -660,27 +786,32 @@ def indexed_to_rgba(data: bytes, pal: Palette, bg_idx: int):
         yield b
         yield a
 
+# Index = aseprite blend mode id, value = Krita composite op id
 BLEND_MODES = [
-    "normal",
-    "multiply",
-    "screen",
-    "overlay",
-    "darken",
-    "lighten",
-    "dodge",
-    "burn",
-    "hard_light",
-    "soft_light_svg",
-    "subtract", # TODO: is `difference` actually different from subtract?
-    "exclusion",
-    "hue",
-    "saturation",
-    "color",
-    "luminosity_sai", #?
-    "addition",
-    "subtract",
-    "divide",
+    "normal",          # 0  normal
+    "multiply",        # 1  multiply
+    "screen",          # 2  screen
+    "overlay",         # 3  overlay
+    "darken",          # 4  darken
+    "lighten",         # 5  lighten
+    "dodge",           # 6  color dodge
+    "burn",            # 7  color burn
+    "hard_light",      # 8  hard light
+    "soft_light_svg",  # 9  soft light
+    "diff",            # 10 difference
+    "exclusion",       # 11 exclusion
+    "hue",             # 12 hue
+    "saturation",      # 13 saturation
+    "color",           # 14 color
+    "luminize",        # 15 luminosity
+    "add",             # 16 addition
+    "subtract",        # 17 subtract
+    "divide",          # 18 divide
 ]
+
+def krita_blend_to_ase(mode: str) -> int:
+    # Krita has many more blend modes than aseprite; fall back to normal.
+    return BLEND_MODES.index(mode) if mode in BLEND_MODES else 0
 
 def load_document_from_ase(ase: AsepriteFile, name: str):
     app = Krita.instance()
@@ -771,18 +902,16 @@ def load_document_from_ase(ase: AsepriteFile, name: str):
                     x, y = cel.pos
                     w, h, data = cel.data
 
-                    if ase.header.bpp == 32:    # RGBA
-                        img_data = QImage(data, w, h, QImage.Format.Format_RGBA8888).rgbSwapped()
-                    elif ase.header.bpp == 16:  # Grayscale
-                        img_data = QImage(data, w, h, QImage.Format.Format_Grayscale16)
+                    if ase.header.bpp == 32:    # RGBA -> Krita's BGRA
+                        pixel_bytes = swap_red_blue(data)
+                    elif ase.header.bpp == 16:  # Grayscale: (value, alpha) is already Krita's GRAYA U8 layout
+                        pixel_bytes = bytes(data)
                     else:                       # Indexed
                         bg_idx = ase.header.trans_idx if (ase.layers[cel.layer_idx].layer_flags & LayerFlags.BACKGROUND) == 0 else -1
                         assert ase.palette is not None
-                        img_data = QImage(bytes(indexed_to_rgba(data, ase.palette, bg_idx)), w, h, QImage.Format.Format_RGBA8888).rgbSwapped()
+                        pixel_bytes = swap_red_blue(bytes(indexed_to_rgba(data, ase.palette, bg_idx)))
 
-                    ptr = img_data.bits()
-                    ptr.setsize(img_data.sizeInBytes())
-                    node.setPixelData(QByteArray(ptr.asstring()), x, y, w, h)
+                    node.setPixelData(QByteArray(pixel_bytes), x, y, w, h)
 
                     if len(ase.frames) > 1:
                         d.setActiveNode(node)
@@ -816,76 +945,123 @@ def load_document_from_ase(ase: AsepriteFile, name: str):
     d.refreshProjection()
     app.activeWindow().addView(d)
 
-def update_ase_file():
-    # TODO: update the current
-    ...
+KRITA_PAINT_TYPE = "paintlayer"
+KRITA_GROUP_TYPE = "grouplayer"
+KRITA_FILTER_TYPE = "filterlayer"
+KRITA_SELECTION_MASK_TYPE = "selectionmask"
+KRITA_MASK_TYPE_SUFFIX = "mask"
 
-def create_ase_from_document() -> AsepriteFile | None:
-    # TODO: create a new aseprite file from the document
-    app = Krita.instance()
-    d = app.activeDocument()
 
-    if d is None:
-        print("No active document to save!")
-        return None
+def is_mask(node: Node) -> bool:
+    return node.type().endswith(KRITA_MASK_TYPE_SUFFIX)
 
-    # header
-    num_frames = 1 #d.animationLength() # TODO
-    bounds = Point(d.width(), d.height())
+def has_effect_masks(node: Node) -> bool:
+    # Selection masks don't change how a layer looks.
+    return any(is_mask(c) and c.type() != KRITA_SELECTION_MASK_TYPE for c in node.childNodes())
 
-    if d.colorModel() != "RGBA" and d.colorModel() != "GRAYA":
-        raise Exception(f"Unsupported color mode: {d.colorModel()}")
+def content_rect(d: Document, node: Node) -> tuple[int, int, int, int]:
+    """The canvas plus anything of the node sticking out past it, as (x, y, w, h)."""
+    b = node.bounds()
+    x0, y0 = min(0, b.x()), min(0, b.y())
+    x1, y1 = max(d.width(), b.x() + b.width()), max(d.height(), b.y() + b.height())
+    return x0, y0, x1 - x0, y1 - y0
 
-    bpp = 16 if d.colorModel() == "GRAYA" else 32 # TODO: indexed (8 bpp)
-    header_flags = 0b011    #? TODO: check?
-    speed = 0
-    trans_idx = 0
-    num_colors = 1  # TODO
-    px_size = Point(1,1)    # TODO?
-    grid = Rect(0,0,16,16)  # TODO?
+def replace_with_paint_layer(d: Document, node: Node) -> Node:
+    """Replace `node` with a paint layer holding its rendered result (masks etc. applied)."""
+    x, y, w, h = content_rect(d, node)
+    new = d.createNode(node.name(), KRITA_PAINT_TYPE)
+    new.setPixelData(node.projectionPixelData(x, y, w, h), x, y, w, h)
+    new.setOpacity(node.opacity())
+    new.setBlendingMode(node.blendingMode())
+    new.setVisible(node.visible())
+    locked = node.locked()
+
+    node.parentNode().addChildNode(new, node)  # directly above `node`
+    node.remove()
+    new.setLocked(locked)
+    return new
+
+def rasterize_layers(d: Document, group: Node) -> None:
+    """Turn every layer except groups and filter layers into a plain paint layer.
+    Groups with masks are flattened, since their masks act on the combined result."""
+    for child in group.childNodes():
+        t = child.type()
+        if is_mask(child) or t == KRITA_FILTER_TYPE:
+            continue
+        if t == KRITA_GROUP_TYPE:
+            if has_effect_masks(child):
+                replace_with_paint_layer(d, child)
+            else:
+                rasterize_layers(d, child)
+        elif t != KRITA_PAINT_TYPE or has_effect_masks(child):
+            replace_with_paint_layer(d, child)
+
+def bake_filter_layers(d: Document, group: Node) -> list[Node]:
+    """Apply each visible filter layer to every paint layer below it in its
+    group (including sub-groups), then remove it. Filter layer opacity and
+    masks are ignored. Returns all paint layers in `group`."""
+    below: list[Node] = []
+    for child in group.childNodes():  # bottom-most first
+        t = child.type()
+        if t == KRITA_GROUP_TYPE:
+            below += bake_filter_layers(d, child)
+        elif t == KRITA_FILTER_TYPE:
+            if child.visible():
+                f = child.filter()
+                for target in below:
+                    x, y, w, h = content_rect(d, target)
+                    locked = target.locked()
+                    target.setLocked(False)
+                    f.apply(target, x, y, w, h)
+                    target.setLocked(locked)
+            child.remove()
+        elif t == KRITA_PAINT_TYPE:
+            below.append(child)
+    return below
+
+
+def create_ase_from_document(d: Document) -> AsepriteFile:
+    """Create an aseprite file from the current state of a Krita document.
+    Works on a copy, so the open document isn't modified."""
+    color_model = d.colorModel()
+    if color_model not in ("RGBA", "GRAYA"):
+        raise ValueError(f"Unsupported color model `{color_model}` (only RGB and grayscale can be exported)")
+    if d.colorDepth() != "U8":
+        raise ValueError(f"Unsupported color depth `{d.colorDepth()}` (only 8-bit integer can be exported)")
+
+    copy = d.clone()
+    try:
+        copy.refreshProjection()
+        copy.waitForDone()
+        rasterize_layers(copy, copy.rootNode())
+        bake_filter_layers(copy, copy.rootNode())
+        copy.waitForDone()
+        return _ase_from_baked_document(copy, bpp=32 if color_model == "RGBA" else 16)
+    finally:
+        copy.close()
+
+def _ase_from_baked_document(d: Document, bpp: int) -> AsepriteFile:
+
+    # Aseprite always has a palette, even in RGB/grayscale mode.
+    palette = Palette(1, [Color(0, 0, 0, 0, None)])
 
     header = AsepriteFileHeader(
-        num_frames,
-        bounds,
-        bpp,
-        header_flags,
-        speed,
-        trans_idx,
-        num_colors,
-        px_size,
-        grid,
+        num_frames=1,
+        bounds=Point(d.width(), d.height()),
+        bpp=bpp,
+        flags=AsepriteFileHeaderFlags.LAYER_OPACITY_VALID | AsepriteFileHeaderFlags.LAYER_BLEND_OPACITY_VALID,
+        speed=100,  # deprecated, aseprite uses the frame duration
+        trans_idx=0,
+        num_colors=len(palette.colors),
+        px_size=Point(1, 1),
+        grid=Rect(0, 0, 16, 16),
     )
 
-    # palette
-    # TODO
-    palette = Palette(num_colors, [Color(0,0,0,0,None)])
-
-    # layers 
-    root = d.rootNode()
-    print("document nodes:")
-    _print_node_tree(root)
-
-    nodes = get_nodes(root)
+    nodes = get_nodes(d.rootNode())
     layers = get_layers_from_nodes(nodes)
+    frames = [Frame(get_cels(nodes, swap_rb=(bpp == 32)))]
 
-    # frames
-    frames: list[Frame] = []
-    for frame_num in range(header.num_frames):
-        cels = get_cels(nodes, frame_num)
-        frames.append(Frame(cels))
-
-    # color profile
-    profile_type = ColorProfileType.PROFILE_SRGB    #?
-    flags = False #?
-    gamma = Fixed(0,0) #?
-    icc_data = None
-    color_profile = ColorProfile(profile_type, flags, gamma, icc_data)
-
-    # tags
-    tags = None
-
-    # user data
-    user_data = None
+    color_profile = ColorProfile(ColorProfileType.PROFILE_SRGB, False, Fixed(0, 0))
 
     return AsepriteFile(
         header,
@@ -893,103 +1069,113 @@ def create_ase_from_document() -> AsepriteFile | None:
         layers,
         frames,
         color_profile,
-        tags,
-        user_data
+        tags=None,
+        user_data=None,
     )
 
-def get_nodes(node, child_level=0) -> list[Node]:
-    nodes = []
+def get_nodes(node: Node, child_level: int = 0) -> list[tuple[Node, int]]:
+    nodes: list[tuple[Node, int]] = []
 
     for child in node.childNodes():
+        if is_mask(child):
+            continue
         nodes.append((child, child_level))
-        if type(child) is GroupLayer:
-            child_children = get_nodes(child, child_level + 1)
-            nodes += [*child_children]
+        if child.type() == KRITA_GROUP_TYPE:
+            nodes += get_nodes(child, child_level + 1)
 
     return nodes
 
-def get_layers_from_nodes(nodes) -> list[Layer]:
-    # TODO: multiple frames...
-    layers = []
+def get_layers_from_nodes(nodes: list[tuple[Node, int]]) -> list[Layer]:
+    layers: list[Layer] = []
 
-    print("nodes i got from the thing:")
     for node, child_level in nodes:
-        print("   ", child_level, node.name(), node.type())
+        is_group = node.type() == KRITA_GROUP_TYPE
 
-        visible = int(node.visible())
-        editable = int(node.locked()) << 1
-        lock_movement = 0 << 2 # ?
-        background = 0 << 3 # ?
-        prefer_linked_cels = 0 << 4 # ?
-        display_collapsed = int(node.collapsed()) << 5
-        reference_layer = 0 << 6 # ?
+        flags = 0
+        if node.visible():
+            flags |= LayerFlags.VISIBLE
+        if not node.locked():
+            flags |= LayerFlags.EDITABLE
+        if is_group and node.collapsed():
+            flags |= LayerFlags.GROUP_COLLAPSED
 
-        flags = reference_layer | display_collapsed | prefer_linked_cels | background | lock_movement | editable | visible
+        layer_type = LayerType.GROUP if is_group else LayerType.NORMAL
+        opacity = 255 if is_group else node.opacity()
 
-        # todo: tilemap (layer_type == 2)
-        layer_type = 0 if node.type() == "paintLayer" else 1
-
-        blend_mode = BLEND_MODES.index(node.blendingMode())
-
-        opacity = 255 if layer_type == 1 else node.opacity()
-
-        name = node.name()
-
-        tileset_idx = None
-        uuid = None
-
-        layers.append(Layer(flags, layer_type, child_level, blend_mode, opacity, name, tileset_idx, uuid))
-        # print(f"  added layer: {layers[-1]}")
+        layers.append(Layer(
+            flags,
+            layer_type,
+            child_level,
+            krita_blend_to_ase(node.blendingMode()),
+            opacity,
+            node.name(),
+            tileset_idx=None,
+            uuid=None,
+        ))
 
     return layers
 
-def get_cels(nodes: list[tuple[Node, int]], frame_num: int) -> list[Cel]:
+def get_cels(nodes: list[tuple[Node, int]], swap_rb: bool) -> list[Cel]:
     cels: list[Cel] = []
 
-    for i, (node, child_level) in enumerate(nodes):
+    for layer_idx, (node, _child_level) in enumerate(nodes):
+        if node.type() == KRITA_GROUP_TYPE:
+            continue  # aseprite groups have no pixel data
+
         rect = node.bounds()
-        x = rect.x()
-        y = rect.y()
-        w = rect.width()
-        h = rect.height()
-        print(f"  node {node.name()} bounds?:", x,y,w,h)
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        if w <= 0 or h <= 0:
+            continue  # empty layer -> no cel
 
-        opacity = 255 # node.opacity()  #??
+        pixels = bytes(node.pixelData(x, y, w, h).data())
+        if swap_rb:
+            pixels = swap_red_blue(pixels)  # Krita BGRA -> aseprite RGBA
 
-        z_index = 0 # ?
-
-        cel_type = 2
-        pixeldata = node.pixelData(x,y,w,h)
-
-        assert type(pixeldata) == QByteArray
-
-        pixels = zlib.compress(pixeldata)
-        data = (w, h, pixels)
-
-        # todo: anything other than non-indexed rgba images...
-        cels.append(Cel(i, Point(x,y), opacity, cel_type, z_index, data))
-        print(f"   appended cel with layer_idx:{i} at {x,y,w,h}, opacity {opacity}, celtype: {cel_type} z_index {z_index} and {len(pixels)} bytes (pre comp: {len(pixeldata)})")
+        cels.append(Cel(layer_idx, Point(x, y), 255, CelType.IMG_COMP, 0, (w, h, pixels)))
 
     return cels
 
-def _print_node_tree(node, level=0):
-    for child in node.childNodes():
-        print("  "*level, child.name(), child.type())
-        if type(child) is GroupLayer:
-            _print_node_tree(child, level+1)
 
+def ase_file_to_bytes(ase: AsepriteFile) -> bytes:
+    use_uuid = (ase.header.flags & AsepriteFileHeaderFlags.LAYER_HAS_UUID) != 0
 
-def save_ase_file(ase: AsepriteFile, filename: str):
-    # TODO: save aseprite file where we already have one loaded
-    ...
-    QDialog()
-    "WARNING!\nThis plugin does not implement all features of aseprite files,"
-    "meaning you WILL MOST LIKELY LOSE DATA if you overwrite a file created with aseprite."
-    "Use at your own risk, you have been warned!"
+    frames_data = BytesIO()
+    for i, frame in enumerate(ase.frames):
+        chunks: list[tuple[int, bytes]] = []
+        if i == 0:
+            if ase.color_profile is not None:
+                chunks.append((ChunkType.COLOR_PROFILE, write_chunk_color_profile(ase.color_profile)))
+            if ase.palette is not None:
+                chunks.append((ChunkType.PALETTE, write_palette_chunk(ase.palette)))
+            for layer in ase.layers:
+                chunks.append((ChunkType.LAYER, write_chunk_layer(layer, use_uuid)))
+        for cel in frame.cels:
+            chunks.append((ChunkType.CEL, write_chunk_cel(cel)))
 
+        body = BytesIO()
+        for chunk_type, chunk_data in chunks:
+            write_chunk(body, chunk_type, chunk_data)
+        body_bytes = body.getvalue()
+
+        write_uint(frames_data, ASE_FRAME_HEADER_SIZE + len(body_bytes), 4)
+        write_uint(frames_data, 0xF1FA, 2)
+        write_uint(frames_data, min(len(chunks), 0xFFFF), 2)  # old chunk count field
+        write_uint(frames_data, frame.duration, 2)
+        write_zeros(frames_data, 2)
+        write_uint(frames_data, len(chunks), 4)
+        frames_data.write(body_bytes)
+
+    frames_bytes = frames_data.getvalue()
+    out = BytesIO()
+    write_ase_header(out, ase.header, ASE_HEADER_SIZE + len(frames_bytes))
+    out.write(frames_bytes)
+    return out.getvalue()
+
+def save_ase_file(ase: AsepriteFile, filename: str) -> None:
+    data = ase_file_to_bytes(ase)
     with open(filename, "wb") as f:
-        print("Todo: write some bytes")
-        f.close()
+        f.write(data)
+
 
 def load_main():
     file = QFileDialog().getOpenFileName(caption="Open Aseprite file...", filter="Aseprite files (*.ase *.aseprite)")
@@ -1005,18 +1191,5 @@ def load_main():
             print(f"read aseprite file with size {ase.header.bounds} and {ase.header.num_frames} frame(s)")
             load_document_from_ase(ase, "abcd")
 
-def save_main():
-    print("TEMP FILENAME!!!") 
-    filename = "/home/iskake/projects/krita_aseprite_plugin/test_save.ase"
-    print(f"Saving file: {filename}")
-
-    ase = create_ase_from_document()
-
-    if ase is None:
-        print("No file to save!")
-    else:
-        save_ase_file(ase, filename)
-
 if __name__ == "__main__":
-    # load_main()
-    save_main()
+    load_main()

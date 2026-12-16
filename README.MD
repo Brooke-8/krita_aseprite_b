@@ -16,21 +16,11 @@ Open aseprite file: `Tools -> Scripts -> Open Aseprite file...`
 
 ## What works
 
-This plugin is currently very wip!!
+This is a fork of iskake's plugin, the main change is that you can save to aseprite files because I wanted to do that :)
+Everything that worked in that plugin as of december 2026 works in this one:
+>So far the project is in a state where most "normal" single frame images load correctly. Specifically there is support for opening Aseprite files into a new document with all cels from the first frame.
 
-So far the project is in a state where most "normal" single frame images load correctly. Specifically there is support for opening Aseprite files into a new document with all cels from the first frame.
+and also you can save as aseprite files! Saving takes the current krita layer tree and exports as an equivelent aseprite tree. Filter layers and masks are applied on groups/subgroups paint layers below them. Vector layers are rasterized. Filter opacity is ignored. 
 
-## What doesn't
 
-Here's a non-exhaustive list of things not yet implemented:
-- Saving documents as `.aseprite` / `.ase` files
-- Palettes
-- Grids
-- Non 1:1 pixel ratios
-- Reference layers
-- Tags
-- Any and all user data (e.g. custom layer colors)
-- Files with more than one frame (such files still load, but only the cels in the first frame will be added to the document)
-    - Additionally, due to how krita handles animations vs. aseprite (with tags and user data), this might require custom dockers to implement
-- Anything involving tiles / tilesets
-- etc...
+
